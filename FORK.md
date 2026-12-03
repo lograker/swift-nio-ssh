@@ -98,7 +98,58 @@ the server's file holds them.
 zlib comes from the platform (`import zlib`, under `canImport(zlib)`);
 where it is missing, only `none` is ever offered.
 
-Each of the nineteen modified files also carries a `MODIFIED in the LogRaker
+Fourth change, post-quantum key exchange (2026-12-03): the fork offers
+`mlkem768x25519-sha256` (RFC 10042), OpenSSH's default since 10.0, ahead
+of everything else. It runs ML-KEM-768 and X25519 together, so a session
+recorded today stays private as long as either one holds. Upstream offers
+only classical ECDH. ML-KEM comes from swift-crypto's `MLKEM768`: CryptoKit
+from macOS, iOS, tvOS, watchOS and visionOS 26, BoringSSL on Linux. Below
+26, or against a server without the hybrid (OpenSSH before 9.9), the
+classical curves follow, with P-521 moved ahead of P-256 (upstream:
+P-384, P-256, P-521, X25519).
+
+- `Sources/NIOSSH/Key Exchange/MLKEM768X25519KeyExchange.swift` (new) - the
+  exchange. It rides the ECDH messages (numbers 30 and 31, one string each
+  way), so `SSHMessages.swift` is untouched. Lengths are checked exactly
+  (1216 bytes in, 1120 back), an all-zero X25519 secret is refused, and so
+  is an ML-KEM key CryptoKit won't encapsulate to (it checks the key's
+  coefficients in `encapsulate()`, not when reading the key).
+- `Sources/NIOSSH/Key Exchange/EllipticCurveKeyExchange.swift` - the
+  RFC 4253 section 7.2 key derivation (letters A to F) moved into
+  `SSHSessionKeyDerivation`, now generic over the hash, with the same
+  output, so both exchanges share it; the protocol's `init` throws, because
+  creating an ML-KEM key can.
+- `Sources/NIOSSH/Key Exchange/SSHKeyExchangeStateMachine.swift` - the
+  offered list (the hybrid first, under `#available`), `try` where an
+  exchanger is made, and `_testOnly_negotiatedKeyExchangeAlgorithm`.
+
+Plus `Tests/NIOSSHTests/LograkerMLKEMTests.swift`: the offer order, both
+ends agree with and without a previous session, two state machines pick
+the hybrid and fall back to P-384 without it, a wrong signature, wrong
+initial bytes or a tampered ciphertext all fail the signature check, and
+wrong lengths, an out-of-range ML-KEM key and all-zero X25519 keys are
+refused.
+
+**The trap:** the shared secret K enters the exchange hash and the key
+derivation as an SSH *string*, where every ECDH method uses an mpint.
+Both ends of these tests are this library, so they agree either way; only
+a real server tells. Checked against OpenSSH 10.5 (`/usr/sbin/sshd` on
+macOS 27) with `KexAlgorithms mlkem768x25519-sha256` alone: it logs
+`kex: algorithm: mlkem768x25519-sha256`, 8 MB read back intact across 58
+rekeys (`RekeyLimit 1M`, every one on the hybrid). With `KexAlgorithms
+ecdh-sha2-nistp384` the same client falls back to it. The other way round,
+OpenSSH 10.5's `ssh` against the `NIOSSHServer` example sent 3 MB intact
+across 25 hybrid key exchanges. Re-run these checks after any rebase that
+touches key exchange.
+
+Building needs Xcode 26 or later (the 26 SDKs), the first with
+`MLKEM768` in CryptoKit; older Xcode versions fail to compile the fork.
+
+Not offered: `sntrup761x25519-sha512` (added in OpenSSH 8.5, its default
+from 9.0 to 9.9; no Swift implementation), so servers from 8.5 to 9.8 stay
+on P-384; and `mlkem768nistp256-sha256` (not in a stock `sshd`'s list).
+
+Each of the twenty modified files also carries a `MODIFIED in the LogRaker
 fork` notice in its header block, below upstream's copyright and SPDX
 lines, which is what Apache 2.0 section 4(b) asks for. The new files say
 `ADDED in the LogRaker fork` instead.

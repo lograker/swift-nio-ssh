@@ -1,14 +1,18 @@
-# swift-nio-ssh, with RSA client authentication
+# swift-nio-ssh, with RSA client authentication and post-quantum key exchange
 
 A fork of [apple/swift-nio-ssh](https://github.com/apple/swift-nio-ssh) that
 adds RSA public-key client authentication, so an SSH client written in Swift
-can use the RSA `.pem` keys Amazon EC2 hands out.
+can use the RSA `.pem` keys Amazon EC2 hands out, and the post-quantum hybrid
+key exchange `mlkem768x25519-sha256` that OpenSSH has used by default since
+10.0.
 
-Forked from tag `0.15.0`. Upstream has no RSA support, by design, and no
-extension point to add one from outside the module.
+Forked from tag `0.15.0`. Upstream has neither, and no extension point to add
+either one from outside the module.
 
 Why it exists and what it took:
-[Adding RSA Support to swift-nio-ssh](https://lograker.app/blog/swift-nio-ssh-rsa-support.html).
+[Adding RSA Support to swift-nio-ssh](https://lograker.app/blog/swift-nio-ssh-rsa-support.html),
+and why post-quantum couldn't wait:
+[Post-Quantum SSH Just Got Urgent](https://lograker.app/blog/post-quantum-ssh-just-got-urgent.html).
 
 ## Read this first
 
@@ -27,8 +31,8 @@ it is published because the problem it solves comes up for other people.
 - **Client authentication only.** RSA *host* keys are not exercised by
   LogRaker and should be treated as untested.
 
-If you can use ed25519, use upstream instead. It is maintained and this is
-not.
+If you can use ed25519 and don't need post-quantum key exchange, use upstream
+instead. It is maintained and this is not.
 
 ## Why
 
@@ -45,11 +49,14 @@ cannot be added from another module. Hence a fork.
 ## Installing
 
 ```swift
-.package(url: "https://github.com/lograker/swift-nio-ssh.git", exact: "0.15.0-rsa.1")
+.package(url: "https://github.com/lograker/swift-nio-ssh.git", exact: "0.15.0-rsa.5")
 ```
 
 Tags are `<upstream version>-rsa.<n>`. Pin one: the branch moves, and
 nothing here is versioned for compatibility.
+
+From `0.15.0-rsa.5` on, building needs Xcode 26 or later, the first with
+ML-KEM in CryptoKit. With an older Xcode, stay on `0.15.0-rsa.4`.
 
 ## What it adds
 
@@ -96,19 +103,55 @@ nio-ssh does not parse `SSH_MSG_EXT_INFO`, so `server-sig-algs` never
 reaches code that could act on it. `rsa-sha2-512` has been accepted since
 OpenSSH 7.2, in 2016.
 
+## Post-quantum key exchange
+
+The fork offers `mlkem768x25519-sha256` ([RFC 10042](https://www.rfc-editor.org/rfc/rfc10042.html))
+ahead of every other key exchange. It runs ML-KEM-768 and X25519 together and
+hashes both secrets into one, so a session somebody records today stays
+private as long as either half holds. There's nothing to call: a client or
+server built on this fork offers it on its own.
+
+Two things decide whether you get it:
+
+- **macOS 26 or later** (iOS, tvOS, watchOS and visionOS 26 too), because
+  that's where CryptoKit got ML-KEM. Below that the hybrid simply isn't
+  offered. On Linux, swift-crypto brings its own.
+- **OpenSSH 9.9 or later** on the other end. Older servers don't know the
+  name, and the negotiation falls through to the classical curves.
+
+Those come in this order: P-384, P-521, P-256, X25519. Upstream puts P-256
+second; this fork moves P-521 ahead of it, since the NSA's December 2026
+advisory reads as doubting the 256-bit curves
+([Filippo Valsorda's reading](https://words.filippo.io/nsa-advisory/)).
+
+The detail that bites: in this key exchange the shared secret goes into the
+exchange hash and the key derivation as an SSH *string*, while every ECDH
+method writes it as an mpint. Get that wrong and both ends of a test built on
+this library still agree with each other, so the tests pass and the first
+real server fails the handshake. That's why this was checked against OpenSSH
+10.5 itself,
+with the server limited to `mlkem768x25519-sha256`: it negotiated the hybrid,
+and 8 MB came back intact across 58 rekeys, every one of them on the hybrid.
+
+Not offered: `sntrup761x25519-sha512` (OpenSSH's post-quantum default from
+9.0 to 9.9, with no Swift implementation), so servers from 8.5 to 9.8 get
+P-384; and `mlkem768nistp256-sha256` (not on a stock OpenSSH server's
+list).
+
 ## What changed
 
-Eight files: `Package.swift`, five sources under `Sources/NIOSSH/`, one
-upstream test that had to change, and one new test file. Every edit carries
-a `LOGRAKER FORK:` marker, so the whole diff against upstream is one
-command:
+Besides RSA and post-quantum key exchange, the fork carries two smaller
+changes: `zlib@openssh.com` transport compression, off unless the
+configuration turns it on, and the RFC 4254 reason code of a refused channel
+open as data on `NIOSSHError`. Every edit carries a `LOGRAKER FORK:` marker,
+so the whole diff against upstream is one command:
 
 ```
 grep -rn "LOGRAKER FORK" Sources/ Tests/ Package.swift
 ```
 
-That is also the rebase checklist. `FORK.md` has the upstream revision and
-the procedure.
+That is also the rebase checklist. `FORK.md` has every changed file, the
+upstream revision and the procedure.
 
 The upstream test change is worth knowing about: `HostKeyTests` used
 `ssh-rsa` as its example of an unrecognized algorithm, which this fork
@@ -134,6 +177,19 @@ Two of them carry the weight:
 The rest cover PEM loading, the size floor, signature wire format, and
 round-tripping a signature through the wire.
 
+```
+swift test --filter LograkerMLKEMTests
+```
+
+These check the offer order, that two state machines settle on the hybrid
+(and on P-384 when one side lacks it), the message sizes, that a tampered
+ciphertext or a wrong signature fails the handshake, and that wrong
+lengths, an out-of-range ML-KEM key and an all-zero X25519 key are refused.
+Below macOS 26, all but the P-384 one are skipped. They can't catch the
+string-versus-mpint mistake above, so after any change to key exchange, run
+a real connection against OpenSSH 9.9 or later with `KexAlgorithms
+mlkem768x25519-sha256` in its `sshd_config`.
+
 ## Staying current
 
 Vendoring or forking opts out of every automatic signal: nothing will tell
@@ -156,5 +212,5 @@ file carries a notice saying it was changed.
 
 swift-nio-ssh is copyright Apple Inc. and the SwiftNIO project authors. This
 fork is not affiliated with, endorsed by, or supported by Apple or the
-SwiftNIO project. If upstream ever adds RSA, this fork should be deleted and
-callers should go back to a stock dependency.
+SwiftNIO project. If upstream ever adds RSA and ML-KEM, this fork should be
+deleted and callers should go back to a stock dependency.

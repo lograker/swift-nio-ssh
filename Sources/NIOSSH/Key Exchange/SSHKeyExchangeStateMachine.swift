@@ -11,9 +11,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // MODIFIED in the LogRaker fork of swift-nio-ssh, which adds transport
-// compression (`zlib@openssh.com`). Every change is marked
-// `LOGRAKER FORK:` below. See FORK.md for the upstream revision and the
-// rebase procedure.
+// compression (`zlib@openssh.com`) and the post-quantum hybrid key exchange
+// `mlkem768x25519-sha256`. Every change is marked `LOGRAKER FORK:` below.
+// See FORK.md for the upstream revision and the rebase procedure.
 //
 //===----------------------------------------------------------------------===//
 
@@ -582,7 +582,8 @@ struct SSHKeyExchangeStateMachine {
     private func exchangerForAlgorithm(_ algorithm: Substring) throws -> EllipticCurveKeyExchangeProtocol {
         for implementation in Self.supportedKeyExchangeImplementations {
             if implementation.keyExchangeAlgorithmNames.contains(algorithm) {
-                return implementation.init(
+                // LOGRAKER FORK: `try`, as creating an ML-KEM key can throw.
+                return try implementation.init(
                     ourRole: self.role,
                     previousSessionIdentifier: self.previousSessionIdentifier
                 )
@@ -632,12 +633,23 @@ struct SSHKeyExchangeStateMachine {
 
 extension SSHKeyExchangeStateMachine {
     // For now this is a static list.
-    static let supportedKeyExchangeImplementations: [EllipticCurveKeyExchangeProtocol.Type] = [
-        EllipticCurveKeyExchange<P384.KeyAgreement.PrivateKey>.self,
-        EllipticCurveKeyExchange<P256.KeyAgreement.PrivateKey>.self,
-        EllipticCurveKeyExchange<P521.KeyAgreement.PrivateKey>.self,
-        EllipticCurveKeyExchange<Curve25519.KeyAgreement.PrivateKey>.self,
-    ]
+    //
+    // LOGRAKER FORK: the post-quantum hybrid `mlkem768x25519-sha256` comes
+    // first wherever ML-KEM is available (CryptoKit from macOS 26; always on
+    // Linux). The classical curves follow, P-384 and P-521 ahead of P-256 and
+    // X25519. The order is the client's preference (RFC 4253 section 7.1).
+    static let supportedKeyExchangeImplementations: [EllipticCurveKeyExchangeProtocol.Type] = {
+        var implementations: [EllipticCurveKeyExchangeProtocol.Type] = [
+            EllipticCurveKeyExchange<P384.KeyAgreement.PrivateKey>.self,
+            EllipticCurveKeyExchange<P521.KeyAgreement.PrivateKey>.self,
+            EllipticCurveKeyExchange<P256.KeyAgreement.PrivateKey>.self,
+            EllipticCurveKeyExchange<Curve25519.KeyAgreement.PrivateKey>.self,
+        ]
+        if #available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *) {
+            implementations.insert(MLKEM768X25519KeyExchange.self, at: 0)
+        }
+        return implementations
+    }()
 
     static let supportedKeyExchangeAlgorithms: [Substring] = supportedKeyExchangeImplementations.flatMap {
         $0.keyExchangeAlgorithmNames
@@ -681,6 +693,24 @@ extension SSHKeyExchangeStateMachine {
         case .idle, .keyExchangeSent, .keyExchangeReceived, .awaitingKeyExchangeInit,
             .awaitingKeyExchangeInitInvalidGuess, .keyExchangeInitSent:
             return nil
+        }
+    }
+
+    // LOGRAKER FORK: lets the tests see which key exchange was picked.
+    var _testOnly_negotiatedKeyExchangeAlgorithm: Substring? {
+        switch self.state {
+        case .idle, .keyExchangeSent, .complete:
+            return nil
+
+        case .keyExchangeReceived(_, let negotiated, _),
+            .awaitingKeyExchangeInitInvalidGuess(_, let negotiated),
+            .awaitingKeyExchangeInit(_, let negotiated),
+            .keyExchangeInitReceived(_, let negotiated),
+            .keyExchangeInitSent(_, let negotiated),
+            .keysExchanged(_, _, let negotiated),
+            .newKeysReceived(_, _, let negotiated),
+            .newKeysSent(_, _, let negotiated):
+            return negotiated.negotiatedKeyExchangeAlgorithm
         }
     }
 

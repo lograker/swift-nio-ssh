@@ -10,6 +10,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
+// MODIFIED in the LogRaker fork of swift-nio-ssh, which adds the
+// post-quantum hybrid key exchange `mlkem768x25519-sha256`. Every change is
+// marked `LOGRAKER FORK:` below. See FORK.md for the upstream revision and
+// the rebase procedure.
+//
 //===----------------------------------------------------------------------===//
 
 import Crypto
@@ -25,7 +30,8 @@ import Foundation
 /// This protocol defines a container used by the key exchange state machine to manage key exchange.
 /// This type erases the specific key exchanger.
 protocol EllipticCurveKeyExchangeProtocol: _NIOSSHSendableMetatype {
-    init(ourRole: SSHConnectionRole, previousSessionIdentifier: ByteBuffer?)
+    // LOGRAKER FORK: throws, because creating an ML-KEM key can.
+    init(ourRole: SSHConnectionRole, previousSessionIdentifier: ByteBuffer?) throws
 
     func initiateKeyExchangeClientSide(allocator: ByteBufferAllocator) -> SSHMessage.KeyExchangeECDHInitMessage
 
@@ -258,35 +264,58 @@ extension EllipticCurveKeyExchange {
             baseHasher.update(bufferPointer: hashPtr)
         }
 
-        switch self.ourRole {
+        // LOGRAKER FORK: the A-F derivation itself moved to `SSHSessionKeyDerivation`
+        // (below), unchanged, so the ML-KEM hybrid key exchange can share it.
+        return SSHSessionKeyDerivation.keys(
+            role: self.ourRole,
+            baseHasher: baseHasher,
+            sessionID: sessionID,
+            expectedKeySizes: expectedKeySizes
+        )
+    }
+}
+
+// LOGRAKER FORK: the RFC 4253 section 7.2 key derivation, moved here from
+// `EllipticCurveKeyExchange` unchanged so the ML-KEM hybrid key exchange
+// (`MLKEM768X25519KeyExchange`) can share it. `baseHasher` has already
+// absorbed K, in the encoding its key exchange method prescribes (an mpint
+// for ECDH, a string for the hybrid), followed by H.
+enum SSHSessionKeyDerivation {
+    static func keys<Hasher: HashFunction>(
+        role: SSHConnectionRole,
+        baseHasher: Hasher,
+        sessionID: ByteBuffer,
+        expectedKeySizes: ExpectedKeySizes
+    ) -> NIOSSHSessionKeys {
+        switch role {
         case .client:
             return NIOSSHSessionKeys(
-                initialInboundIV: self.generateServerToClientIV(
+                initialInboundIV: Self.generateServerToClientIV(
                     baseHasher: baseHasher,
                     sessionID: sessionID,
                     expectedKeySize: expectedKeySizes.ivSize
                 ),
-                initialOutboundIV: self.generateClientToServerIV(
+                initialOutboundIV: Self.generateClientToServerIV(
                     baseHasher: baseHasher,
                     sessionID: sessionID,
                     expectedKeySize: expectedKeySizes.ivSize
                 ),
-                inboundEncryptionKey: self.generateServerToClientEncryptionKey(
+                inboundEncryptionKey: Self.generateServerToClientEncryptionKey(
                     baseHasher: baseHasher,
                     sessionID: sessionID,
                     expectedKeySize: expectedKeySizes.encryptionKeySize
                 ),
-                outboundEncryptionKey: self.generateClientToServerEncryptionKey(
+                outboundEncryptionKey: Self.generateClientToServerEncryptionKey(
                     baseHasher: baseHasher,
                     sessionID: sessionID,
                     expectedKeySize: expectedKeySizes.encryptionKeySize
                 ),
-                inboundMACKey: self.generateServerToClientMACKey(
+                inboundMACKey: Self.generateServerToClientMACKey(
                     baseHasher: baseHasher,
                     sessionID: sessionID,
                     expectedKeySize: expectedKeySizes.macKeySize
                 ),
-                outboundMACKey: self.generateClientToServerMACKey(
+                outboundMACKey: Self.generateClientToServerMACKey(
                     baseHasher: baseHasher,
                     sessionID: sessionID,
                     expectedKeySize: expectedKeySizes.macKeySize
@@ -294,32 +323,32 @@ extension EllipticCurveKeyExchange {
             )
         case .server:
             return NIOSSHSessionKeys(
-                initialInboundIV: self.generateClientToServerIV(
+                initialInboundIV: Self.generateClientToServerIV(
                     baseHasher: baseHasher,
                     sessionID: sessionID,
                     expectedKeySize: expectedKeySizes.ivSize
                 ),
-                initialOutboundIV: self.generateServerToClientIV(
+                initialOutboundIV: Self.generateServerToClientIV(
                     baseHasher: baseHasher,
                     sessionID: sessionID,
                     expectedKeySize: expectedKeySizes.ivSize
                 ),
-                inboundEncryptionKey: self.generateClientToServerEncryptionKey(
+                inboundEncryptionKey: Self.generateClientToServerEncryptionKey(
                     baseHasher: baseHasher,
                     sessionID: sessionID,
                     expectedKeySize: expectedKeySizes.encryptionKeySize
                 ),
-                outboundEncryptionKey: self.generateServerToClientEncryptionKey(
+                outboundEncryptionKey: Self.generateServerToClientEncryptionKey(
                     baseHasher: baseHasher,
                     sessionID: sessionID,
                     expectedKeySize: expectedKeySizes.encryptionKeySize
                 ),
-                inboundMACKey: self.generateClientToServerMACKey(
+                inboundMACKey: Self.generateClientToServerMACKey(
                     baseHasher: baseHasher,
                     sessionID: sessionID,
                     expectedKeySize: expectedKeySizes.macKeySize
                 ),
-                outboundMACKey: self.generateServerToClientMACKey(
+                outboundMACKey: Self.generateServerToClientMACKey(
                     baseHasher: baseHasher,
                     sessionID: sessionID,
                     expectedKeySize: expectedKeySizes.macKeySize
@@ -328,14 +357,14 @@ extension EllipticCurveKeyExchange {
         }
     }
 
-    private func generateClientToServerIV(
-        baseHasher: PrivateKey.Hasher,
+    private static func generateClientToServerIV<Hasher: HashFunction>(
+        baseHasher: Hasher,
         sessionID: ByteBuffer,
         expectedKeySize: Int
     ) -> [UInt8] {
-        assert(expectedKeySize <= PrivateKey.Hasher.Digest.byteCount)
+        assert(expectedKeySize <= Hasher.Digest.byteCount)
         return Array(
-            self.generateSpecificHash(
+            Self.generateSpecificHash(
                 baseHasher: baseHasher,
                 discriminatorByte: UInt8(ascii: "A"),
                 sessionID: sessionID
@@ -343,14 +372,14 @@ extension EllipticCurveKeyExchange {
         )
     }
 
-    private func generateServerToClientIV(
-        baseHasher: PrivateKey.Hasher,
+    private static func generateServerToClientIV<Hasher: HashFunction>(
+        baseHasher: Hasher,
         sessionID: ByteBuffer,
         expectedKeySize: Int
     ) -> [UInt8] {
-        assert(expectedKeySize <= PrivateKey.Hasher.Digest.byteCount)
+        assert(expectedKeySize <= Hasher.Digest.byteCount)
         return Array(
-            self.generateSpecificHash(
+            Self.generateSpecificHash(
                 baseHasher: baseHasher,
                 discriminatorByte: UInt8(ascii: "B"),
                 sessionID: sessionID
@@ -358,14 +387,14 @@ extension EllipticCurveKeyExchange {
         )
     }
 
-    private func generateClientToServerEncryptionKey(
-        baseHasher: PrivateKey.Hasher,
+    private static func generateClientToServerEncryptionKey<Hasher: HashFunction>(
+        baseHasher: Hasher,
         sessionID: ByteBuffer,
         expectedKeySize: Int
     ) -> SymmetricKey {
-        assert(expectedKeySize <= PrivateKey.Hasher.Digest.byteCount)
+        assert(expectedKeySize <= Hasher.Digest.byteCount)
         return SymmetricKey.truncatingDigest(
-            self.generateSpecificHash(
+            Self.generateSpecificHash(
                 baseHasher: baseHasher,
                 discriminatorByte: UInt8(ascii: "C"),
                 sessionID: sessionID
@@ -374,14 +403,14 @@ extension EllipticCurveKeyExchange {
         )
     }
 
-    private func generateServerToClientEncryptionKey(
-        baseHasher: PrivateKey.Hasher,
+    private static func generateServerToClientEncryptionKey<Hasher: HashFunction>(
+        baseHasher: Hasher,
         sessionID: ByteBuffer,
         expectedKeySize: Int
     ) -> SymmetricKey {
-        assert(expectedKeySize <= PrivateKey.Hasher.Digest.byteCount)
+        assert(expectedKeySize <= Hasher.Digest.byteCount)
         return SymmetricKey.truncatingDigest(
-            self.generateSpecificHash(
+            Self.generateSpecificHash(
                 baseHasher: baseHasher,
                 discriminatorByte: UInt8(ascii: "D"),
                 sessionID: sessionID
@@ -390,14 +419,14 @@ extension EllipticCurveKeyExchange {
         )
     }
 
-    private func generateClientToServerMACKey(
-        baseHasher: PrivateKey.Hasher,
+    private static func generateClientToServerMACKey<Hasher: HashFunction>(
+        baseHasher: Hasher,
         sessionID: ByteBuffer,
         expectedKeySize: Int
     ) -> SymmetricKey {
-        assert(expectedKeySize <= PrivateKey.Hasher.Digest.byteCount)
+        assert(expectedKeySize <= Hasher.Digest.byteCount)
         return SymmetricKey.truncatingDigest(
-            self.generateSpecificHash(
+            Self.generateSpecificHash(
                 baseHasher: baseHasher,
                 discriminatorByte: UInt8(ascii: "E"),
                 sessionID: sessionID
@@ -406,14 +435,14 @@ extension EllipticCurveKeyExchange {
         )
     }
 
-    private func generateServerToClientMACKey(
-        baseHasher: PrivateKey.Hasher,
+    private static func generateServerToClientMACKey<Hasher: HashFunction>(
+        baseHasher: Hasher,
         sessionID: ByteBuffer,
         expectedKeySize: Int
     ) -> SymmetricKey {
-        assert(expectedKeySize <= PrivateKey.Hasher.Digest.byteCount)
+        assert(expectedKeySize <= Hasher.Digest.byteCount)
         return SymmetricKey.truncatingDigest(
-            self.generateSpecificHash(
+            Self.generateSpecificHash(
                 baseHasher: baseHasher,
                 discriminatorByte: UInt8(ascii: "F"),
                 sessionID: sessionID
@@ -422,11 +451,11 @@ extension EllipticCurveKeyExchange {
         )
     }
 
-    private func generateSpecificHash(
-        baseHasher: PrivateKey.Hasher,
+    private static func generateSpecificHash<Hasher: HashFunction>(
+        baseHasher: Hasher,
         discriminatorByte: UInt8,
         sessionID: ByteBuffer
-    ) -> PrivateKey.Hasher.Digest {
+    ) -> Hasher.Digest {
         var localHasher = baseHasher
         localHasher.update(byte: discriminatorByte)
         localHasher.update(data: sessionID.readableBytesView)
