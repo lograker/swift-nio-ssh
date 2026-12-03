@@ -240,4 +240,140 @@ final class LograkerCompressionTests: XCTestCase {
         XCTAssertEqual(SSHCompressionAlgorithm.offered(compressionEnabled: false), [SSHCompressionAlgorithm.noneName])
         XCTAssertNil(SSHCompressionAlgorithm(name: "zlib"))
     }
+
+    // MARK: New keys start a fresh stream
+
+    // OpenSSH starts a fresh zlib stream in each direction with every set of
+    // keys after user authentication. Two ends of this library agree either
+    // way, so these build the other end by hand: one new stream per set of
+    // keys, as OpenSSH's.
+
+    func testSerializerStartsAFreshStreamWithNewKeys() throws {
+        let message = SSHMessage.ignore(.init(data: logText(lines: 50)))
+        var serializer = SSHPacketSerializer()
+        var version = ByteBuffer()
+        try serializer.serialize(message: .version(Self.versionString), to: &version)
+
+        let first = try Self.protections()
+        serializer.addEncryption(first.sender, compression: .zlibOpenSSH)
+        serializer.startDelayedCompression()
+        let firstInflater = try SSHCompressionStream(direction: .decompress)
+        for _ in 0..<2 {
+            var inflated = try firstInflater.decompress(
+                Self.payload(of: message, from: &serializer, receiver: first.receiver)
+            )
+            XCTAssertEqual(try inflated.readSSHMessage(), message)
+        }
+
+        let second = try Self.protections()
+        serializer.addEncryption(second.sender, compression: .zlibOpenSSH)
+        var inflated = try SSHCompressionStream(direction: .decompress).decompress(
+            Self.payload(of: message, from: &serializer, receiver: second.receiver)
+        )
+        XCTAssertEqual(try inflated.readSSHMessage(), message)
+
+        let third = try Self.protections()
+        serializer.addEncryption(third.sender, compression: .none)
+        var plain = try Self.payload(of: message, from: &serializer, receiver: third.receiver)
+        XCTAssertEqual(try plain.readSSHMessage(), message)
+    }
+
+    func testParserStartsAFreshStreamWithNewKeys() throws {
+        let message = SSHMessage.ignore(.init(data: logText(lines: 50)))
+        var parser = SSHPacketParser(isServer: false, allocator: ByteBufferAllocator())
+        var versionSerializer = SSHPacketSerializer()
+        var version = ByteBuffer()
+        try versionSerializer.serialize(message: .version(Self.versionString), to: &version)
+        parser.append(bytes: &version)
+        XCTAssertEqual(try parser.nextPacket(), .version(Self.versionString))
+
+        var sequenceNumber: UInt32 = 0
+        func receive(_ packet: ByteBuffer) throws {
+            var packet = packet
+            sequenceNumber &+= 1
+            parser.append(bytes: &packet)
+            XCTAssertEqual(try parser.nextPacket(), message)
+        }
+
+        let first = try Self.protections()
+        parser.addEncryption(first.receiver, compression: .zlibOpenSSH)
+        parser.startDelayedCompression()
+        let firstDeflater = try SSHCompressionStream(direction: .compress)
+        for _ in 0..<2 {
+            try receive(Self.packet(message, compressor: firstDeflater, sender: first.sender, sequenceNumber: sequenceNumber))
+        }
+
+        let second = try Self.protections()
+        parser.addEncryption(second.receiver, compression: .zlibOpenSSH)
+        try receive(
+            Self.packet(
+                message,
+                compressor: SSHCompressionStream(direction: .compress),
+                sender: second.sender,
+                sequenceNumber: sequenceNumber
+            )
+        )
+
+        let third = try Self.protections()
+        parser.addEncryption(third.receiver, compression: .none)
+        try receive(Self.packet(message, compressor: nil, sender: third.sender, sequenceNumber: sequenceNumber))
+    }
+}
+
+extension LograkerCompressionTests {
+    fileprivate static let versionString = "SSH-2.0-LogRakerTest"
+
+    /// Fresh keys for one direction: the sending end's and the receiving end's.
+    fileprivate static func protections() throws -> (
+        sender: NIOSSHTransportProtection, receiver: NIOSSHTransportProtection
+    ) {
+        let sizes = AES256GCMOpenSSHTransportProtection.keySizes
+        let keys = NIOSSHSessionKeys(
+            initialInboundIV: .init(randomBytes: sizes.ivSize),
+            initialOutboundIV: .init(randomBytes: sizes.ivSize),
+            inboundEncryptionKey: SymmetricKey(size: .bits256),
+            outboundEncryptionKey: SymmetricKey(size: .bits256),
+            inboundMACKey: SymmetricKey(size: .bits128),
+            outboundMACKey: SymmetricKey(size: .bits128)
+        )
+        return (
+            try AES256GCMOpenSSHTransportProtection(initialKeys: keys),
+            try AES256GCMOpenSSHTransportProtection(initialKeys: keys.inverted)
+        )
+    }
+
+    /// The decrypted payload of the packet `serializer` writes for `message`.
+    fileprivate static func payload(
+        of message: SSHMessage,
+        from serializer: inout SSHPacketSerializer,
+        receiver: NIOSSHTransportProtection
+    ) throws -> ByteBuffer {
+        let sequenceNumber = serializer.sequenceNumber
+        var packet = ByteBuffer()
+        try serializer.serialize(message: message, to: &packet)
+        try receiver.decryptFirstBlock(&packet)
+        return try receiver.decryptAndVerifyRemainingPacket(&packet, sequenceNumber: sequenceNumber)
+    }
+
+    /// An encrypted packet for `message`, compressed by `compressor` if given.
+    fileprivate static func packet(
+        _ message: SSHMessage,
+        compressor: SSHCompressionStream?,
+        sender: NIOSSHTransportProtection,
+        sequenceNumber: UInt32
+    ) throws -> ByteBuffer {
+        var packet = ByteBuffer()
+        if let compressor {
+            try packet.writeSSHPacket(
+                message: message,
+                lengthEncrypted: sender.lengthEncrypted,
+                blockSize: sender.cipherBlockSize,
+                compressor: compressor
+            )
+        } else {
+            packet.writeSSHPacket(message: message, lengthEncrypted: sender.lengthEncrypted, blockSize: sender.cipherBlockSize)
+        }
+        try sender.encryptPacket(&packet, sequenceNumber: sequenceNumber)
+        return packet
+    }
 }

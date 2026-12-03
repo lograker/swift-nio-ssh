@@ -55,20 +55,33 @@ struct SSHPacketParser {
     /// string, bounded by `maximumPreambleLineCount`.
     private var preambleLineCount: Int
 
-    // LOGRAKER FORK: compression negotiated with the keys, waiting for
-    // user authentication to succeed (`startDelayedCompression`), and the
-    // stream once it has. A rekey keeps a running stream.
+    // LOGRAKER FORK: compression negotiated with the keys, whether user
+    // authentication has succeeded (`startDelayedCompression`), and the
+    // stream. Every set of keys after that starts a fresh stream, made
+    // with the first packet under them: OpenSSH restarts its own at every
+    // rekey (`ssh_set_newkeys` in its packet.c), so a running stream
+    // would no longer match the peer's.
     private var negotiatedCompression: SSHCompressionAlgorithm = .none
+    private var compressionStarted = false
     private var decompressor: SSHCompressionStream?
 
     /// LOGRAKER FORK: start decompressing, if it was negotiated: every
     /// packet after the one with user authentication's success.
-    mutating func startDelayedCompression() throws {
-        guard self.negotiatedCompression == .zlibOpenSSH, self.decompressor == nil else { return }
-        self.decompressor = try SSHCompressionStream(
+    mutating func startDelayedCompression() {
+        self.compressionStarted = true
+    }
+
+    /// LOGRAKER FORK: the stream for the current keys, once compression
+    /// has started and if they brought it.
+    private mutating func currentDecompressor() throws -> SSHCompressionStream? {
+        guard self.compressionStarted, self.negotiatedCompression == .zlibOpenSSH else { return nil }
+        if let decompressor = self.decompressor { return decompressor }
+        let decompressor = try SSHCompressionStream(
             direction: .decompress,
             inflatedPayloadLimit: Int(self.maximumEncryptedPacketLength)
         )
+        self.decompressor = decompressor
+        return decompressor
     }
 
     /// Testing only: the number of bytes we can discard from this buffer.
@@ -106,8 +119,10 @@ struct SSHPacketParser {
     /// They must be added monotonically, and may only be added once, while the parser is in an
     /// idle state.
     mutating func addEncryption(_ protection: NIOSSHTransportProtection, compression: SSHCompressionAlgorithm = .none) {
-        // LOGRAKER FORK: remember the compression that came with the keys.
+        // LOGRAKER FORK: the compression that came with the keys, in a
+        // fresh stream.
         self.negotiatedCompression = compression
+        self.decompressor = nil
         switch self.state {
         case .cleartextWaitingForLength:
             self.state = .encryptedWaitingForLength(protection)
@@ -364,14 +379,16 @@ struct SSHPacketParser {
     }
 
     private mutating func parseCiphertext(length: UInt32, protection: NIOSSHTransportProtection) throws -> SSHMessage? {
-        try self.buffer.rewindReaderOnError { buffer in
+        // LOGRAKER FORK: fetched first, as making it changes `self`.
+        let decompressor = try self.currentDecompressor()
+        return try self.buffer.rewindReaderOnError { buffer in
             guard var buffer = buffer.readSlice(length: Int(length) + MemoryLayout<UInt32>.size) else {
                 return nil
             }
 
             var content = try protection.decryptAndVerifyRemainingPacket(&buffer, sequenceNumber: self.sequenceNumber)
             // LOGRAKER FORK: inflated, once compression has started.
-            if let decompressor = self.decompressor {
+            if let decompressor {
                 content = try decompressor.decompress(content)
             }
             guard let message = try content.readSSHMessage(), content.readableBytes == 0, buffer.readableBytes == 0

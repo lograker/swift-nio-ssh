@@ -82,8 +82,9 @@ logs compress many times over, which matters on slow and metered links.
 - `Sources/NIOSSH/Connection State Machine/SSHConnectionStateMachine.swift` -
   starts both directions right after `SSH_MSG_USERAUTH_SUCCESS`, received
   (client) or sent (server): the "delayed" in OpenSSH's name, so nothing
-  from an unauthenticated peer is ever inflated. A rekey keeps a running
-  stream, as OpenSSH does.
+  from an unauthenticated peer is ever inflated. Every set of keys after
+  that starts a fresh stream in its direction, as OpenSSH does at each
+  rekey (`ssh_set_newkeys` in its `packet.c`).
 - `Sources/NIOSSH/SSHClientConfiguration.swift`,
   `Sources/NIOSSH/SSHServerConfiguration.swift`, `Sources/NIOSSH/Role.swift` -
   the switch.
@@ -91,9 +92,17 @@ logs compress many times over, which matters on slow and metered links.
 Plus `Tests/NIOSSHTests/LograkerCompressionTests.swift`: a compressed
 connection carries data intact and smaller, a server without compression
 falls back to `none`, it is off by default, it survives rekeys both ways,
-the stream carries on across packets, and an oversized inflate is refused.
-Checked against OpenSSH 8.9 too: 1,000 lines read back byte for byte as
-the server's file holds them.
+the stream carries on across packets, an oversized inflate is refused, and
+new keys start a fresh stream both ways (checked against an end built by
+hand the way OpenSSH's works, since two ends of this library agree either
+way). Checked against OpenSSH 8.9 too: 1,000 lines read back byte for byte
+as the server's file holds them.
+
+Fixed 2026-12-03: until then a rekey kept the running stream, so the first
+rekey after login broke the connection to any OpenSSH server with an
+error from zlib. Checked since against OpenSSH 10.5 with `Compression yes`
+and `RekeyLimit 1M`: 10.9 MB of text and random bytes read back intact
+across 71 rekeys.
 
 zlib comes from the platform (`import zlib`, under `canImport(zlib)`);
 where it is missing, only `none` is ever offered.
@@ -136,7 +145,8 @@ Both ends of these tests are this library, so they agree either way; only
 a real server tells. Checked against OpenSSH 10.5 (`/usr/sbin/sshd` on
 macOS 27) with `KexAlgorithms mlkem768x25519-sha256` alone: it logs
 `kex: algorithm: mlkem768x25519-sha256`, 8 MB read back intact across 58
-rekeys (`RekeyLimit 1M`, every one on the hybrid). With `KexAlgorithms
+rekeys (`RekeyLimit 1M`, every one on the hybrid), and 10.9 MB across 71
+with `zlib@openssh.com` on as well. With `KexAlgorithms
 ecdh-sha2-nistp384` the same client falls back to it. The other way round,
 OpenSSH 10.5's `ssh` against the `NIOSSHServer` example sent 3 MB intact
 across 25 hybrid key exchanges. Re-run these checks after any rebase that

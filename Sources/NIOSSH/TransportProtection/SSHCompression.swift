@@ -64,7 +64,7 @@ enum SSHCompressionAlgorithm: Equatable {
 
 #if canImport(zlib)
 
-/// One direction's zlib stream, kept for the life of the connection.
+/// One direction's zlib stream, kept until the next set of keys.
 final class SSHCompressionStream {
     enum Direction {
         case compress

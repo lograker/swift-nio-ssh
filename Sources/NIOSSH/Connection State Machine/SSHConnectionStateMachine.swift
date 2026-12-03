@@ -342,8 +342,8 @@ struct SSHConnectionStateMachine {
                         // LOGRAKER FORK: delayed compression starts with
                         // the packets after this one, both ways.
                         var active = ActiveState(state)
-                        try active.parser.startDelayedCompression()
-                        try active.serializer.startDelayedCompression()
+                        active.parser.startDelayedCompression()
+                        active.serializer.startDelayedCompression()
                         self = .active(active)
                         return result
 
@@ -978,8 +978,8 @@ struct SSHConnectionStateMachine {
                 // LOGRAKER FORK: delayed compression starts with the
                 // packets after this one, both ways.
                 var active = ActiveState(state)
-                try active.parser.startDelayedCompression()
-                try active.serializer.startDelayedCompression()
+                active.parser.startDelayedCompression()
+                active.serializer.startDelayedCompression()
                 self.state = .active(active)
 
             case .userAuthFailure(let message):

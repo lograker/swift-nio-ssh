@@ -29,23 +29,38 @@ struct SSHPacketSerializer {
     private var state: State = .initialized
     private(set) var sequenceNumber: UInt32 = 0
 
-    // LOGRAKER FORK: compression negotiated with the keys, waiting for
-    // user authentication to succeed (`startDelayedCompression`), and the
-    // stream once it has. A rekey keeps a running stream.
+    // LOGRAKER FORK: compression negotiated with the keys, whether user
+    // authentication has succeeded (`startDelayedCompression`), and the
+    // stream. Every set of keys after that starts a fresh stream, made
+    // with the first packet under them: OpenSSH restarts its own at every
+    // rekey (`ssh_set_newkeys` in its packet.c), so a running stream
+    // would no longer match the peer's.
     private var negotiatedCompression: SSHCompressionAlgorithm = .none
+    private var compressionStarted = false
     private var compressor: SSHCompressionStream?
 
     /// LOGRAKER FORK: start compressing, if it was negotiated: every
     /// packet after user authentication succeeded.
-    mutating func startDelayedCompression() throws {
-        guard self.negotiatedCompression == .zlibOpenSSH, self.compressor == nil else { return }
-        self.compressor = try SSHCompressionStream(direction: .compress)
+    mutating func startDelayedCompression() {
+        self.compressionStarted = true
+    }
+
+    /// LOGRAKER FORK: the stream for the current keys, once compression
+    /// has started and if they brought it.
+    private mutating func currentCompressor() throws -> SSHCompressionStream? {
+        guard self.compressionStarted, self.negotiatedCompression == .zlibOpenSSH else { return nil }
+        if let compressor = self.compressor { return compressor }
+        let compressor = try SSHCompressionStream(direction: .compress)
+        self.compressor = compressor
+        return compressor
     }
 
     /// Encryption schemes can be added to a packet serializer whenever encryption is negotiated.
     mutating func addEncryption(_ protection: NIOSSHTransportProtection, compression: SSHCompressionAlgorithm = .none) {
-        // LOGRAKER FORK: remember the compression that came with the keys.
+        // LOGRAKER FORK: the compression that came with the keys, in a
+        // fresh stream.
         self.negotiatedCompression = compression
+        self.compressor = nil
         switch self.state {
         case .cleartext:
             self.state = .encrypted(protection)
@@ -73,7 +88,7 @@ struct SSHPacketSerializer {
             let index = buffer.readerIndex
             buffer.moveReaderIndex(to: buffer.writerIndex)
             // LOGRAKER FORK: compressed, once compression has started.
-            if let compressor = self.compressor {
+            if let compressor = try self.currentCompressor() {
                 try buffer.writeSSHPacket(
                     message: message,
                     lengthEncrypted: protection.lengthEncrypted,
